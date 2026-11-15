@@ -26,8 +26,33 @@ impl SSDLoss {
         tgt_boxes: Tensor<3>,        // [N, A, 4]
         pos_mask: Tensor<2, Int>,    // [N, A]
     ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
-        let cls_loss = sigmoid_focal_loss(pred_logits, tgt_classes, 0.25, 2.0);
-        let reg_loss = ssd_regression_loss(pred_boxes, tgt_boxes, pos_mask);
+        let cls_loss_sum =
+            sigmoid_focal_loss(pred_logits, tgt_classes, 0.25, 2.0);
+        let reg_loss =
+            ssd_regression_loss(pred_boxes, tgt_boxes, pos_mask.clone());
+
+        // Normalize classification loss by the number of positive anchors,
+        // matching the regression loss and standard SSD/RetinaNet practice.
+        // Clamp denominator to 1.0 if num_pos == 0 to prevent division-by-eps
+        // singularities (which occur when a batch has no positive anchors,
+        // e.g. in the 4-image overfit probe containing empty.jpg).
+        let device = pos_mask.device();
+        let num_pos = pos_mask.clone().float().sum();
+
+        // Safely extract the scalar value without unwrap().
+        // Falls back to 1.0 if conversion fails or tensor is empty.
+        let num_pos_val = match num_pos.clone().into_data().try_to_vec::<f32>()
+        {
+            Ok(v) if !v.is_empty() => v[0],
+            _ => 1.0,
+        };
+
+        let denominator = if num_pos_val > 1.0 {
+            num_pos.clone()
+        } else {
+            Tensor::<1>::ones([1], &device)
+        };
+        let cls_loss = cls_loss_sum / denominator;
 
         let total = cls_loss.clone() * self.cls_weight
             + reg_loss.clone() * self.reg_weight;
@@ -52,12 +77,23 @@ pub fn sigmoid_focal_loss(
     let num_classes = logits.dims()[2];
     let eps = 1e-6;
 
+    // Ignored targets (-1) must contribute nothing to the loss. Burn's
+    // one_hot_fill interprets negative indices as counting from the last
+    // class, so we clamp them into range here and zero those rows out on
+    // the final per-element loss below.
+    let is_valid = targets
+        .clone()
+        .float()
+        .greater_equal_elem(0.0)
+        .float()
+        .unsqueeze_dim(2); // [N, A, 1]
+
+    let safe_targets =
+        targets.clone().float().clamp(0.0, (num_classes - 1) as f32);
+
     // one-hot encode targets: [N, A, C] Float
     let targets_oh: Tensor<3> =
-        targets
-            .clone()
-            .float()
-            .one_hot_fill(num_classes, 1.0, 0.0, -1);
+        safe_targets.one_hot_fill(num_classes, 1.0, 0.0, -1);
 
     // sigmoid probabilities
     let p_raw: Tensor<3> = sigmoid(logits.clone());
@@ -102,8 +138,9 @@ pub fn sigmoid_focal_loss(
     let ce: Tensor<3> =
         -(targets_oh.clone() * p.log() + one_minus_targets * one_minus_p.log());
 
-    // final focal loss
-    return (focal_weight * ce).mean();
+    // final focal loss (summed; caller normalizes by num_pos);
+    // ignored anchors are masked out entirely
+    return (focal_weight * ce * is_valid).sum();
 }
 
 /// SSD-style masked Huber (Smooth L1) regression loss.
@@ -419,6 +456,25 @@ mod tests {
         assert!(
             value > 0.0,
             "loss should be positive when some anchors are active"
+        );
+    }
+
+    #[test]
+    fn test_focal_loss_ignores_minus_one_targets() {
+        let device = Default::default();
+
+        // a fully ignored anchor must contribute exactly zero loss,
+        // no matter how wrong the logits are
+        let logits = Tensor::<3>::from_floats([[[5.0, -5.0, 2.0]]], &device);
+        let targets = Tensor::<2, Int>::from_ints([[-1]], &device);
+
+        let loss = sigmoid_focal_loss(logits, targets, 0.25, 2.0);
+        let value = scalar_value(loss);
+
+        assert!(
+            value.abs() < 1e-6,
+            "ignored anchors must contribute zero loss, got {}",
+            value
         );
     }
 }
