@@ -27,11 +27,11 @@
   ],
   "categories": [
     {
-      "id": 0,
+      "id": 1,
       "name": "dot"
     },
     {
-      "id": 1,
+      "id": 2,
       "name": "triangle"
     }
   ],
@@ -39,7 +39,7 @@
     {
       "id": 0,
       "image_id": 0,
-      "category_id": 0,
+      "category_id": 1,
       "segmentation": [],
       "bbox": [
         3.1251719394773056,
@@ -54,7 +54,7 @@
     {
       "id": 1,
       "image_id": 0,
-      "category_id": 0,
+      "category_id": 1,
       "segmentation": [],
       "bbox": [
         3.2572214580467658,
@@ -69,7 +69,7 @@
     {
       "id": 2,
       "image_id": 0,
-      "category_id": 1,
+      "category_id": 2,
       "segmentation": [],
       "bbox": [
         15.097661623108666,
@@ -84,7 +84,7 @@
     {
       "id": 3,
       "image_id": 1,
-      "category_id": 0,
+      "category_id": 1,
       "segmentation": [],
       "bbox": [
         3.125171939477304,
@@ -99,7 +99,7 @@
     {
       "id": 4,
       "image_id": 1,
-      "category_id": 1,
+      "category_id": 2,
       "segmentation": [],
       "bbox": [
         15.27372764786794,
@@ -114,7 +114,7 @@
     {
       "id": 5,
       "image_id": 2,
-      "category_id": 0,
+      "category_id": 1,
       "segmentation": [],
       "bbox": [
         10.07977991746905,

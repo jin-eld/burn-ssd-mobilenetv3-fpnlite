@@ -21,16 +21,26 @@ impl SSDBatcher {
 
 impl Batcher<SSDSample, SSDBatch> for SSDBatcher {
     fn batch(&self, items: Vec<SSDSample>, device: &Device) -> SSDBatch {
+        // ImageNet channel statistics. Required because the pretrained
+        // backbone's BatchNorm running stats were computed on
+        // mean/std-normalized inputs; feeding raw [0, 1] pixels distorts
+        // every feature map whenever BN runs on running stats (frozen
+        // backbone, or valid mode).
+        let mean = Tensor::<1>::from_floats([0.485, 0.456, 0.406], device)
+            .reshape([3, 1, 1]);
+        let std = Tensor::<1>::from_floats([0.229, 0.224, 0.225], device)
+            .reshape([3, 1, 1]);
+
         // create tensors on the target device (handles autodiff/non-autodiff seamlessly)
         let images: Vec<Tensor<3>> = items
             .iter()
             .map(|s| {
-                Tensor::<3>::from_data(s.image_data.clone(), device)
+                let img = Tensor::<3>::from_data(s.image_data.clone(), device)
                     .permute([2, 0, 1]) // [H, W, C] -> [C, H, W]
-                    / 255.0 // normalize to [0, 1] and cast to float
+                    / 255.0; // normalize to [0, 1] and cast to float
+                return (img - mean.clone()) / std.clone();
             })
             .collect();
-
         // stack into [batch, C, H, W]
         let images = Tensor::stack::<4>(images, 0);
 
@@ -111,5 +121,46 @@ mod tests {
         assert_eq!(batch.images.dims(), [1, 3, 320, 320]);
         assert!(batch.boxes[0].is_empty());
         assert!(batch.labels[0].is_empty());
+    }
+
+    #[test]
+    fn test_batcher_applies_imagenet_mean_std_normalization() {
+        let device = Device::default();
+
+        // mid-gray pixels: 128/255 ≈ 0.502 after correct normalization
+        let sample = SSDSample {
+            image_data: TensorData::new(
+                vec![128u8; 4 * 4 * 3],
+                Shape::new([4, 4, 3]),
+            ),
+            boxes: vec![],
+            labels: vec![],
+        };
+
+        let batch = SSDBatcher::new().batch(vec![sample], &device);
+
+        assert_eq!(
+            batch.images.dtype(),
+            burn::tensor::DType::F32,
+            "batched images must be float32"
+        );
+
+        let vals = batch.images.into_data().try_to_vec::<f32>().unwrap();
+        let raw = 128.0f32 / 255.0;
+        let expected = [
+            (raw - 0.485) / 0.229,
+            (raw - 0.456) / 0.224,
+            (raw - 0.406) / 0.225,
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            let channel = i / 16; // 4x4 image, channel-major after permute
+            assert!(
+                (v - expected[channel]).abs() < 1e-3,
+                "pixel value {} is not {} for channel {}",
+                v,
+                expected[channel],
+                channel
+            );
+        }
     }
 }
