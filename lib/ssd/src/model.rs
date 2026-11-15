@@ -115,11 +115,19 @@ impl SSDLiteMobileNetV3 {
     }
 
     pub fn inner_model(&self) -> &SSDLiteMobileNetV3Model {
-        &self.model
+        return &self.model;
     }
 
     pub fn decoder(&self) -> &BoxDecoder {
-        &self.decoder
+        return &self.decoder;
+    }
+
+    /// Freeze the backbone parameters (stops gradient tracking and disables
+    /// training flags for its BatchNorm layers). Used for transfer learning
+    /// to prevent catastrophic forgetting of pretrained features.
+    pub fn freeze_backbone(mut self) -> Self {
+        self.model.backbone = self.model.backbone.freeze();
+        return self;
     }
 
     /// Raw head outputs: logits and variance-scaled box deltas (no decoding).

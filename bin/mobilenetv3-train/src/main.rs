@@ -58,6 +58,16 @@ struct Args {
     #[cfg(feature = "pretrained")]
     #[argh(switch)]
     pretrained_backbone: bool,
+
+    /// number of initial epochs to freeze the backbone (requires
+    /// --pretrained-backbone)
+    #[argh(option)]
+    freeze_backbone_epochs: Option<usize>,
+
+    /// base learning rate (defaults to 1e-3 for pretrained, 6e-3 for
+    /// from-scratch)
+    #[argh(option)]
+    learning_rate: Option<f64>,
 }
 
 fn main() {
@@ -93,10 +103,18 @@ fn main() {
 
     let device = Device::wgpu(Default::default()).autodiff();
 
-    #[cfg(not(feature = "pretrained"))]
-    let pretrained_backbone = false;
     #[cfg(feature = "pretrained")]
-    let pretrained_backbone = args.pretrained_backbone;
+    let use_pretrained = args.pretrained_backbone;
+    #[cfg(not(feature = "pretrained"))]
+    let use_pretrained = false;
+
+    let base_lr = args.learning_rate.unwrap_or_else(|| {
+        if use_pretrained {
+            1e-3
+        } else {
+            6e-3
+        }
+    });
 
     if let Err(e) = training::training::trainer::train(
         &args.coco_json,
@@ -106,7 +124,9 @@ fn main() {
         args.seed,
         &args.output,
         args.resume,
-        pretrained_backbone,
+        use_pretrained,
+        args.freeze_backbone_epochs,
+        base_lr,
         &device,
     ) {
         eprintln!("{}", e);
