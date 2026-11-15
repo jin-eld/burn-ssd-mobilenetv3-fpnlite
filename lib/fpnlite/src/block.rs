@@ -13,7 +13,7 @@ use mobilenetv3::Relu6;
 pub struct DepthwiseSeparableBlock {
     depthwise: Conv2d,
     pointwise: Conv2d,
-    activation: Relu6,
+    activation: Option<Relu6>,
 }
 
 impl DepthwiseSeparableBlock {
@@ -22,7 +22,7 @@ impl DepthwiseSeparableBlock {
         out_channels: usize,
         device: &Device,
     ) -> Self {
-        return Self::build(in_channels, out_channels, 1, device);
+        return Self::build(in_channels, out_channels, 1, true, device);
     }
 
     pub fn new_stride2(
@@ -30,13 +30,24 @@ impl DepthwiseSeparableBlock {
         out_channels: usize,
         device: &Device,
     ) -> Self {
-        return Self::build(in_channels, out_channels, 2, device);
+        return Self::build(in_channels, out_channels, 2, true, device);
+    }
+
+    /// Creates a depthwise separable convolution without a final activation.
+    /// Used for raw classification logits and bounding box deltas.
+    pub fn new_no_activation(
+        in_channels: usize,
+        out_channels: usize,
+        device: &Device,
+    ) -> Self {
+        return Self::build(in_channels, out_channels, 1, false, device);
     }
 
     fn build(
         in_channels: usize,
         out_channels: usize,
         stride: usize,
+        use_activation: bool,
         device: &Device,
     ) -> Self {
         let depthwise = Conv2dConfig::new([in_channels, in_channels], [3, 3])
@@ -49,16 +60,25 @@ impl DepthwiseSeparableBlock {
             .with_stride([1, 1])
             .init(device);
 
+        let activation = if use_activation {
+            Some(Relu6::new())
+        } else {
+            None
+        };
+
         return Self {
             depthwise,
             pointwise,
-            activation: Relu6::new(),
+            activation,
         };
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let x = self.depthwise.forward(x);
         let x = self.pointwise.forward(x);
-        return self.activation.forward(x);
+        match &self.activation {
+            Some(act) => act.forward(x),
+            None => x,
+        }
     }
 }

@@ -31,16 +31,21 @@ impl SSDLiteHead {
 
         for (c, &a) in in_channels.iter().zip(num_anchors_per_level.iter()) {
             // classification: A * C channels
-            cls_heads.push(DepthwiseSeparableBlock::new(
+            // IMPORTANT: No activation for raw logits!
+            cls_heads.push(DepthwiseSeparableBlock::new_no_activation(
                 *c,
                 a * num_classes,
                 device,
             ));
 
             // regression: A * 4 channels
-            bbox_heads.push(DepthwiseSeparableBlock::new(*c, a * 4, device));
+            // IMPORTANT: No activation for raw box deltas!
+            bbox_heads.push(DepthwiseSeparableBlock::new_no_activation(
+                *c,
+                a * 4,
+                device,
+            ));
         }
-
         return Self {
             cls_heads,
             bbox_heads,
