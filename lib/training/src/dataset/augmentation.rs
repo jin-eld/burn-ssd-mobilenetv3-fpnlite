@@ -5,6 +5,11 @@
 //! (brightness / contrast / hue) do not move pixels spatially and therefore
 //! require no box adjustment; geometric transforms (horizontal flip) must be
 //! mirrored on the normalized cxcywh boxes.
+//!
+//! The SSD-style random IoU crop ([`sample_crop`] / [`apply_crop`]) runs at
+//! original resolution before all other transforms: it zooms into object
+//! regions so that small instances occupy more of the 320x320 input and the
+//! positive-anchor ratio rises.
 
 use image::RgbImage;
 use rand::RngExt;
@@ -71,6 +76,134 @@ pub fn flip_boxes(boxes: &mut [[f32; 4]]) {
     for b in boxes.iter_mut() {
         b[0] = 1.0 - b[0];
     }
+}
+
+/// IoU of two axis-aligned rectangles in xywh format (same units).
+fn iou_xywh(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let ix0 = a[0].max(b[0]);
+    let iy0 = a[1].max(b[1]);
+    let ix1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let iy1 = (a[1] + a[3]).min(b[1] + b[3]);
+
+    let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+    let union = a[2] * a[3] + b[2] * b[3] - inter;
+    if union <= 0.0 {
+        return 0.0;
+    }
+    return inter / union;
+}
+
+/// SSD-style min-IoU crop modes (classic set, sans the no-crop outcome).
+pub const CROP_MIN_IOU_OPTIONS: [f32; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+
+/// Number of rectangle trials per sampled mode.
+const CROP_TRIALS: usize = 40;
+/// Crop area scale range (fraction of the image area, before clamping).
+const CROP_MIN_SCALE: f32 = 0.2;
+const CROP_MAX_SCALE: f32 = 1.0;
+/// Crop aspect ratio range (w/h).
+const CROP_MIN_ASPECT: f32 = 0.5;
+const CROP_MAX_ASPECT: f32 = 2.0;
+
+/// Draw an SSD-style random crop: with probability 1/6 the sample is left
+/// uncropped, otherwise a min-IoU mode is drawn uniformly from
+/// [`CROP_MIN_IOU_OPTIONS`] and delegated to [`sample_crop_mode`].
+pub fn sample_crop<R: RngExt>(
+    rng: &mut R,
+    boxes: &[[f32; 4]], // xywh pixels, original resolution
+    img_w: u32,
+    img_h: u32,
+) -> Option<[u32; 4]> {
+    // 1 of 6 equally likely outcomes leaves the image untouched.
+    let mode = rng.random_range(0usize..6);
+    if mode == 0 {
+        return None;
+    }
+    return sample_crop_mode(
+        rng,
+        boxes,
+        img_w,
+        img_h,
+        CROP_MIN_IOU_OPTIONS[mode - 1],
+        CROP_TRIALS,
+    );
+}
+
+// Sample up to `trials` crop rectangles (pixel xywh) until one satisfies
+/// `iou(crop, box) >= min_iou` for at least one ground-truth box.
+/// Returns `None` when no rectangle satisfies the constraint, which also
+/// covers images without any ground-truth boxes.
+pub fn sample_crop_mode<R: RngExt>(
+    rng: &mut R,
+    boxes: &[[f32; 4]], // xywh pixels, original resolution
+    img_w: u32,
+    img_h: u32,
+    min_iou: f32,
+    trials: usize,
+) -> Option<[u32; 4]> {
+    let w = img_w as f32;
+    let h = img_h as f32;
+
+    for _ in 0..trials {
+        let scale = rng.random_range(CROP_MIN_SCALE..CROP_MAX_SCALE);
+        let aspect = rng.random_range(CROP_MIN_ASPECT..CROP_MAX_ASPECT);
+
+        let cw = (w * (scale * aspect).sqrt()).min(w);
+        let ch = (h * (scale / aspect).sqrt()).min(h);
+
+        let x0 = rng.random_range(0.0..=(w - cw));
+        let y0 = rng.random_range(0.0..=(h - ch));
+
+        // round once; the same rounded rect is used for pixels and boxes.
+        // the acceptance check is then applied to the ROUNDED rect, so the
+        // actually-returned rectangle is guaranteed to satisfy min_iou.
+        let rx = x0.round() as u32;
+        let ry = y0.round() as u32;
+        let rw = (cw.round() as u32).min(img_w - rx);
+        let rh = (ch.round() as u32).min(img_h - ry);
+        if rw < 1 || rh < 1 {
+            continue;
+        }
+
+        let rounded = [rx as f32, ry as f32, rw as f32, rh as f32];
+        if !boxes.iter().any(|b| iou_xywh(&rounded, b) >= min_iou) {
+            continue;
+        }
+        return Some([rx, ry, rw, rh]);
+    }
+    return None;
+}
+
+/// Apply a pixel crop to boxes and labels: keep boxes whose center falls
+/// inside the crop, intersect them with the crop (truncation is accepted)
+/// and translate them into the crop frame.
+pub fn apply_crop(
+    boxes: &[[f32; 4]], // xywh pixels, original frame
+    labels: &[usize],
+    rect: &[u32; 4], // x0, y0, w, h pixels
+) -> (Vec<[f32; 4]>, Vec<usize>) {
+    let rx = rect[0] as f32;
+    let ry = rect[1] as f32;
+    let rw = rect[2] as f32;
+    let rh = rect[3] as f32;
+
+    let mut out_boxes = Vec::new();
+    let mut out_labels = Vec::new();
+
+    for (b, l) in boxes.iter().zip(labels.iter()) {
+        let cx = b[0] + b[2] / 2.0;
+        let cy = b[1] + b[3] / 2.0;
+        if cx < rx || cx > rx + rw || cy < ry || cy > ry + rh {
+            continue;
+        }
+        let x0 = b[0].max(rx);
+        let y0 = b[1].max(ry);
+        let x1 = (b[0] + b[2]).min(rx + rw);
+        let y1 = (b[1] + b[3]).min(ry + rh);
+        out_boxes.push([x0 - rx, y0 - ry, x1 - x0, y1 - y0]);
+        out_labels.push(*l);
+    }
+    return (out_boxes, out_labels);
 }
 
 #[cfg(test)]
@@ -182,5 +315,76 @@ mod tests {
             assert!((0.5..1.5).contains(&p.contrast));
             assert!((-18..18).contains(&p.hue));
         }
+    }
+
+    fn seeded_rng() -> rand::rngs::StdRng {
+        use rand::SeedableRng;
+        return rand::rngs::StdRng::seed_from_u64(469);
+    }
+
+    #[test]
+    fn test_iou_xywh_basics() {
+        let a = [0.0, 0.0, 10.0, 10.0];
+        assert!((iou_xywh(&a, &a) - 1.0).abs() < 1e-6);
+        assert!(iou_xywh(&a, &[20.0, 20.0, 5.0, 5.0]).abs() < 1e-6);
+        // half overlap: inter 50, union 150
+        let b = [5.0, 0.0, 10.0, 10.0];
+        assert!((iou_xywh(&a, &b) - 50.0 / 150.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sample_crop_empty_boxes_is_identity() {
+        let mut rng = seeded_rng();
+        for _ in 0..32 {
+            assert_eq!(sample_crop(&mut rng, &[], 64, 64), None);
+        }
+    }
+
+    #[test]
+    fn test_sample_crop_mode_tiny_box_high_iou_never_fires() {
+        let mut rng = seeded_rng();
+        // a 1%-area box cannot reach IoU 0.9 against crops of >= 20% area
+        let boxes = vec![[30.0, 30.0, 6.0, 6.0]];
+        assert_eq!(sample_crop_mode(&mut rng, &boxes, 64, 64, 0.9, 40), None);
+    }
+
+    #[test]
+    fn test_sample_crop_mode_respects_constraint_and_bounds() {
+        let mut rng = seeded_rng();
+        let boxes = vec![[16.0, 16.0, 32.0, 32.0]];
+        for _ in 0..32 {
+            let rect = sample_crop_mode(&mut rng, &boxes, 64, 64, 0.3, 40)
+                .expect("a crop must be found for a large box");
+            let [x, y, w, h] = rect;
+            assert!(x + w <= 64);
+            assert!(y + h <= 64);
+            assert!(w >= 1 && h >= 1);
+            let crop_f = [x as f32, y as f32, w as f32, h as f32];
+            assert!(iou_xywh(&crop_f, &boxes[0]) >= 0.3);
+        }
+    }
+
+    #[test]
+    fn test_apply_crop_keeps_centers_clips_and_translates() {
+        let boxes = vec![
+            [10.0, 10.0, 20.0, 20.0], // center (20,20): inside rect
+            [40.0, 40.0, 10.0, 10.0], // center (45,45): outside rect
+        ];
+        let labels = vec![1, 2];
+        let rect = [15, 15, 20, 20];
+
+        let (cb, cl) = apply_crop(&boxes, &labels, &rect);
+        assert_eq!(cl, vec![1]);
+        assert_eq!(cb.len(), 1);
+        // intersect [15,15,30,30] with rect [15,15,35,35] -> [0,0,15,15]
+        assert_eq!(cb[0], [0.0, 0.0, 15.0, 15.0]);
+    }
+
+    #[test]
+    fn test_sample_crop_is_deterministic_for_same_seed() {
+        let boxes = vec![[16.0, 16.0, 32.0, 32.0]];
+        let a = sample_crop(&mut seeded_rng(), &boxes, 64, 64);
+        let b = sample_crop(&mut seeded_rng(), &boxes, 64, 64);
+        assert_eq!(a, b);
     }
 }

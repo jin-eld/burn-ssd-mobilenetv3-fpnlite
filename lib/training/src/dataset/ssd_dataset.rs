@@ -98,7 +98,7 @@ impl Dataset<SSDSample> for SSDDataset {
         };
 
         // extract boxes + labels from annotation
-        let (mut boxes, labels): (Vec<[f32; 4]>, Vec<usize>) = match item
+        let (mut boxes, mut labels): (Vec<[f32; 4]>, Vec<usize>) = match item
             .annotation
         {
             Annotation::BoundingBoxes(v) => {
@@ -109,9 +109,31 @@ impl Dataset<SSDSample> for SSDDataset {
             _ => (Vec::new(), Vec::new()),
         };
 
-        // photometric distortion + optional horizontal flip (train only)
+        // SSD-style random IoU crop at original resolution (train only);
+        // the crop frame becomes the new source frame for box scaling
+        let mut src_w = w;
+        let mut src_h = h;
         let mut rgb = dyn_img.to_rgb8();
+        if self.augment {
+            if let Some(rect) =
+                super::augmentation::sample_crop(&mut rand::rng(), &boxes, w, h)
+            {
+                let (cb, cl) =
+                    super::augmentation::apply_crop(&boxes, &labels, &rect);
+                boxes = cb;
+                labels = cl;
+                rgb = image::imageops::crop_imm(
+                    &rgb, rect[0], rect[1], rect[2], rect[3],
+                )
+                .to_image();
+                src_w = rect[2];
+                src_h = rect[3];
+            }
+        }
+
+        // photometric distortion + optional horizontal flip (train only)
         rgb = super::augmentation::distort_image(rgb, &params);
+
         if params.hflip {
             rgb = super::augmentation::flip_image(&rgb);
         }
@@ -123,8 +145,8 @@ impl Dataset<SSDSample> for SSDDataset {
         // scale boxes to new size (still in [x,y,w,h] pixels)
         scale_coco_boxes(
             &mut boxes,
-            w as f32,
-            h as f32,
+            src_w as f32,
+            src_h as f32,
             self.input_w as f32,
             self.input_h as f32,
         );
