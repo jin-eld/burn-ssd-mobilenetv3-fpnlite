@@ -47,6 +47,8 @@ pub struct MapResult {
     /// Per-class AP (mean over thresholds), indexed by class id. Classes
     /// without ground truth are excluded from `map` and left at 0.0 here.
     pub per_class_ap: Vec<f32>,
+    /// Per-class AP at IoU = 0.50.
+    pub per_class_ap50: Vec<f32>,
 }
 
 /// Compute COCO mAP over a set of images.
@@ -89,6 +91,7 @@ pub fn evaluate_map(
 
     // Average each class's AP over all thresholds.
     let mut per_class_ap = vec![0.0f32; num_classes];
+    let mut per_class_ap50 = vec![0.0f32; num_classes];
     let mut class_count = 0usize;
     for c in 0..num_classes {
         if !has_gt[c] {
@@ -96,6 +99,8 @@ pub fn evaluate_map(
         }
         let sum: f32 = ap[c].iter().sum();
         per_class_ap[c] = sum / COCO_IOU_THRESHOLDS.len() as f32;
+        // t_idx 0 corresponds to IoU = 0.50
+        per_class_ap50[c] = ap[c][0];
         class_count += 1;
     }
 
@@ -108,6 +113,7 @@ pub fn evaluate_map(
         map50,
         map75,
         per_class_ap,
+        per_class_ap50,
     };
 }
 

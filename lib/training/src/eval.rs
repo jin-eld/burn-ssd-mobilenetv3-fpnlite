@@ -84,7 +84,6 @@ pub fn evaluate(
 ) -> Result<MapResult, String> {
     let input_w = 320;
     let input_h = 320;
-    let num_foreground_classes = 11;
 
     // 1. Load dataset and reproduce the exact same val split
     let inner =
@@ -110,6 +109,7 @@ pub fn evaluate(
     let temp_dataset =
         SSDDataset::new(temp_inner, input_w, input_h, all_indices, false);
     let num_classes_with_bg = temp_dataset.num_classes();
+    let num_foreground_classes = num_classes_with_bg - 1;
 
     // Dynamically load class names from the COCO JSON
     let class_names = load_class_names(coco_json)?;
@@ -189,9 +189,10 @@ pub fn evaluate(
         Vec::new();
 
     let batcher = SSDBatcher::new();
+    // Sequential order: mAP is order-invariant, and keeping the loader
+    // unshuffled guarantees visualization image i matches detection i.
     let loader = DataLoaderBuilder::new(batcher)
         .batch_size(1)
-        .shuffle(0)
         .set_device(device.clone())
         .build(dataset_valid);
 
@@ -347,11 +348,43 @@ pub fn evaluate(
         num_foreground_classes,
     );
 
+    // Aggregate ground truth counts per class for the summary table
+    let mut gt_counts = vec![0usize; num_foreground_classes];
+    for gts in &all_ground_truths {
+        for gt in gts {
+            if gt.class_id < num_foreground_classes {
+                gt_counts[gt.class_id] += 1;
+            }
+        }
+    }
+
     println!("\n=== mAP Results ===");
     println!("mAP @ 0.50:0.95 : {:.4}", map_result.map);
     println!("mAP @ 0.50      : {:.4}", map_result.map50);
     println!("mAP @ 0.75      : {:.4}", map_result.map75);
     println!("===================");
+
+    println!("\n--- Per-Class AP ---");
+    println!(
+        "{:<16} {:>8} {:>11} {:>8}",
+        "Class", "GT count", "AP@0.5:0.95", "AP@0.5"
+    );
+    for (c, &ap_val) in map_result.per_class_ap.iter().enumerate() {
+        if gt_counts[c] == 0 {
+            continue; // Skip classes not present in this validation split
+        }
+        let coco_cat_id = c + 1;
+        let class_name = class_names
+            .get(&coco_cat_id)
+            .map(|s| s.as_str())
+            .unwrap_or("unknown");
+
+        println!(
+            "{:<16} {:>8} {:>11.4} {:>8.4}",
+            class_name, gt_counts[c], ap_val, map_result.per_class_ap50[c]
+        );
+    }
+    println!("--------------------");
 
     return Ok(map_result);
 }
