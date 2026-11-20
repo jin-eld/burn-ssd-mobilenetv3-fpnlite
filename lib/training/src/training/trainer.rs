@@ -9,9 +9,16 @@ use burn::{
         SgdConfig,
     },
     store::ModuleRecord,
-    tensor::Device,
-    train::{metric::LossMetric, Learner, SupervisedTraining},
+    tensor::{
+        distributed::{DistributedConfig, ReduceOperation},
+        Device,
+    },
+    train::{
+        metric::LossMetric, ExecutionStrategy, Learner, SupervisedTraining,
+        TrainingStrategy,
+    },
 };
+
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::SeedableRng;
@@ -131,10 +138,17 @@ pub fn train(
     pretrained_backbone: bool,
     freeze_backbone_epochs: Option<usize>,
     base_lr: f64,
-    device: &Device,
+    devices: Vec<Device>,
 ) -> Result<(), String> {
     let input_w = 320;
     let input_h = 320;
+
+    if devices.is_empty() {
+        return Err("Can't start training with zero devices!".into());
+    }
+
+    // Use the first device as the main device for model init and dataloaders
+    let device = devices[0].clone().autodiff();
 
     if let Some(freeze_epochs) = freeze_backbone_epochs {
         if !pretrained_backbone {
@@ -422,6 +436,21 @@ pub fn train(
                 ))
                 .num_epochs(phase_num_epochs)
                 .with_default_checkpointers();
+
+        if devices.len() > 1 {
+            println!(
+                "Injecting DDP strategy across {} devices...",
+                devices.len()
+            );
+            let strategy = ExecutionStrategy::ddp(
+                devices.clone(),
+                DistributedConfig {
+                    all_reduce_op: ReduceOperation::Mean,
+                },
+            );
+            training = training
+                .with_training_strategy(TrainingStrategy::Default(strategy));
+        }
 
         // Tell the training loop to start counting from the resumed epoch
         if current_epoch > 0 {

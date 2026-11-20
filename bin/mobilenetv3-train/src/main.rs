@@ -1,5 +1,5 @@
 use argh::FromArgs;
-use burn::tensor::Device;
+use burn::tensor::{Device, DeviceType};
 
 /// SSD-MobileNetV3-FPNLite training CLI.
 #[derive(FromArgs)]
@@ -68,6 +68,10 @@ struct Args {
     /// from-scratch)
     #[argh(option)]
     learning_rate: Option<f64>,
+
+    /// enable distributed training on all available discrete GPUs
+    #[argh(switch)]
+    enable_ddp: bool,
 }
 
 fn main() {
@@ -101,7 +105,20 @@ fn main() {
         return;
     }
 
-    let device = Device::wgpu(Default::default()).autodiff();
+    let devices = if args.enable_ddp {
+        enumerate_discrete_gpus()
+    } else {
+        vec![Device::wgpu(Default::default())]
+    };
+
+    if devices.is_empty() {
+        eprintln!("No discrete GPUs found");
+        return;
+    }
+
+    if args.enable_ddp {
+        println!("Using {} discrete GPU(s) for DDP training", devices.len());
+    }
 
     #[cfg(feature = "pretrained")]
     let use_pretrained = args.pretrained_backbone;
@@ -127,9 +144,35 @@ fn main() {
         use_pretrained,
         args.freeze_backbone_epochs,
         base_lr,
-        &device,
+        devices,
     ) {
         eprintln!("{}", e);
         std::process::exit(1);
     }
+}
+
+// CPU also shows up as a Vulkan device, but DDP crashes when the CPU
+// is in the mix, we need to filter it out and use only actual GPUs
+fn enumerate_discrete_gpus() -> Vec<Device> {
+    let all_devices = Device::enumerate(DeviceType::Wgpu);
+    let mut discrete = Vec::new();
+
+    for device in all_devices.iter() {
+        if let Some(desc) = device.description() {
+            let name = desc.name.to_lowercase();
+            // Filter out known software adapters
+            let is_software = name.contains("llvmpipe")
+                || name.contains("lavapipe")
+                || name.contains("swiftshader");
+
+            if !is_software {
+                println!("Found discrete GPU: {}", desc.name);
+                discrete.push(device.clone());
+            } else {
+                println!("Skipping software adapter: {}", desc.name);
+            }
+        }
+    }
+
+    return discrete;
 }
