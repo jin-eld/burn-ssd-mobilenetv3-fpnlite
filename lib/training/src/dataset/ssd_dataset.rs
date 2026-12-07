@@ -131,6 +131,25 @@ impl Dataset<SSDSample> for SSDDataset {
             }
         }
 
+        // SSD-style random zoom-out (train only): embed the current frame
+        // into a larger gray canvas so objects appear smaller; the canvas
+        // becomes the new source frame for box scaling
+        if self.augment {
+            if let Some((scale, ox, oy)) = super::augmentation::sample_zoomout(
+                &mut rand::rng(),
+                src_w,
+                src_h,
+            ) {
+                let (canvas, zb, cw, ch) = super::augmentation::apply_zoomout(
+                    &rgb, &boxes, scale, ox, oy,
+                );
+                rgb = canvas;
+                boxes = zb;
+                src_w = cw;
+                src_h = ch;
+            }
+        }
+
         // photometric distortion + optional horizontal flip (train only)
         rgb = super::augmentation::distort_image(rgb, &params);
 

@@ -10,9 +10,21 @@
 //! original resolution before all other transforms: it zooms into object
 //! regions so that small instances occupy more of the 320x320 input and the
 //! positive-anchor ratio rises.
+//!
+//! The random zoom-out ([`sample_zoomout`] / [`apply_zoomout`]) runs right
+//! after the crop: it embeds the current frame into a larger mid-gray canvas
+//! so objects appear smaller, teaching context and small-object robustness.
 
-use image::RgbImage;
+use image::{Rgb, RgbImage};
 use rand::RngExt;
+
+/// Random zoom-out probability: half of the samples are left untouched.
+const ZOOMOUT_PROBABILITY: f64 = 0.5;
+/// Canvas scale range: canvas side = image side * scale.
+const ZOOMOUT_MIN_SCALE: f32 = 1.0;
+const ZOOMOUT_MAX_SCALE: f32 = 2.0;
+/// Fill value for the canvas border (mid gray).
+const ZOOMOUT_FILL: u8 = 128;
 
 /// One sample's augmentation draw.
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +218,64 @@ pub fn apply_crop(
     return (out_boxes, out_labels);
 }
 
+/// Sample SSD-style random zoom-out parameters.
+///
+/// With probability [`ZOOMOUT_PROBABILITY`] returns `Some((scale, ox, oy))`
+/// describing a canvas of `image * scale` pixels in which the image is
+/// placed at pixel offset `(ox, oy)`; otherwise `None` (sample untouched).
+pub fn sample_zoomout<R: RngExt>(
+    rng: &mut R,
+    img_w: u32,
+    img_h: u32,
+) -> Option<(f32, f32, f32)> {
+    if !rng.random_bool(ZOOMOUT_PROBABILITY) {
+        return None;
+    }
+    let scale = rng.random_range(ZOOMOUT_MIN_SCALE..ZOOMOUT_MAX_SCALE);
+    // same rounding as apply_zoomout, so the offset bounds match exactly
+    let canvas_w = (img_w as f32 * scale).round();
+    let canvas_h = (img_h as f32 * scale).round();
+    let ox = rng.random_range(0.0..=(canvas_w - img_w as f32));
+    let oy = rng.random_range(0.0..=(canvas_h - img_h as f32));
+    return Some((scale, ox, oy));
+}
+
+/// Embed `img` into a larger mid-gray canvas at pixel offset `(ox, oy)` and
+/// shift every box by the same offset. All boxes survive: the whole source
+/// frame is inside the canvas. Returns the canvas, the shifted boxes and
+/// the canvas dimensions (the new source frame for box scaling).
+pub fn apply_zoomout(
+    img: &RgbImage,
+    boxes: &[[f32; 4]], // xywh pixels, current source frame
+    scale: f32,
+    ox: f32,
+    oy: f32,
+) -> (RgbImage, Vec<[f32; 4]>, u32, u32) {
+    let w = img.width();
+    let h = img.height();
+    let canvas_w = (w as f32 * scale).round() as u32;
+    let canvas_h = (h as f32 * scale).round() as u32;
+
+    // round once and clamp so the image always fits the canvas
+    let ox = (ox.round() as u32).min(canvas_w.saturating_sub(w));
+    let oy = (oy.round() as u32).min(canvas_h.saturating_sub(h));
+
+    let mut canvas =
+        RgbImage::from_pixel(canvas_w, canvas_h, Rgb([ZOOMOUT_FILL; 3]));
+    for y in 0..h {
+        for x in 0..w {
+            canvas.put_pixel(ox + x, oy + y, *img.get_pixel(x, y));
+        }
+    }
+
+    let out_boxes = boxes
+        .iter()
+        .map(|b| [b[0] + ox as f32, b[1] + oy as f32, b[2], b[3]])
+        .collect();
+
+    return (canvas, out_boxes, canvas_w, canvas_h);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -386,5 +456,56 @@ mod tests {
         let a = sample_crop(&mut seeded_rng(), &boxes, 64, 64);
         let b = sample_crop(&mut seeded_rng(), &boxes, 64, 64);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn test_sample_zoomout_params_stay_in_bounds() {
+        let mut rng = seeded_rng();
+        let mut seen_some = false;
+        for _ in 0..64 {
+            if let Some((scale, ox, oy)) = sample_zoomout(&mut rng, 64, 32) {
+                seen_some = true;
+                assert!((1.0..2.0).contains(&scale));
+                let canvas_w = (64.0 * scale).round();
+                let canvas_h = (32.0 * scale).round();
+                assert!(ox >= 0.0 && ox <= canvas_w - 64.0);
+                assert!(oy >= 0.0 && oy <= canvas_h - 32.0);
+            }
+        }
+        assert!(seen_some, "zoom-out must fire at least once in 64 draws");
+    }
+
+    #[test]
+    fn test_apply_zoomout_offsets_boxes_and_fills_border() {
+        let mut img = RgbImage::new(8, 8);
+        for x in 0..8u32 {
+            for y in 0..8u32 {
+                img.put_pixel(x, y, Rgb([x as u8 * 10, y as u8 * 10, 255]));
+            }
+        }
+        let boxes = vec![[2.0, 2.0, 4.0, 4.0], [0.0, 0.0, 1.0, 1.0]];
+
+        let (canvas, zb, cw, ch) = apply_zoomout(&img, &boxes, 2.0, 3.0, 5.0);
+        assert_eq!((cw, ch), (16, 16));
+        // every box survives, shifted by the rounded offset
+        assert_eq!(zb.len(), 2);
+        assert_eq!(zb[0], [5.0, 7.0, 4.0, 4.0]);
+        assert_eq!(zb[1], [3.0, 5.0, 1.0, 1.0]);
+        // border is mid gray fill
+        assert_eq!(canvas.get_pixel(0, 0).0, [128, 128, 128]);
+        assert_eq!(canvas.get_pixel(15, 15).0, [128, 128, 128]);
+        // image content lands exactly at the offset
+        assert_eq!(canvas.get_pixel(3, 5), img.get_pixel(0, 0));
+        assert_eq!(canvas.get_pixel(10, 12), img.get_pixel(7, 7));
+    }
+
+    #[test]
+    fn test_apply_zoomout_scale_one_is_pure_translation() {
+        let img = RgbImage::from_pixel(4, 4, Rgb([7, 8, 9]));
+        let boxes = vec![[1.0, 1.0, 2.0, 2.0]];
+        let (canvas, zb, cw, ch) = apply_zoomout(&img, &boxes, 1.0, 0.0, 0.0);
+        assert_eq!((cw, ch), (4, 4));
+        assert_eq!(zb[0], [1.0, 1.0, 2.0, 2.0]);
+        assert_eq!(canvas.get_pixel(2, 2).0, [7, 8, 9]);
     }
 }
